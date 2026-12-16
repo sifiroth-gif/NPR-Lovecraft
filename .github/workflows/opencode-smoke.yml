@@ -9,20 +9,45 @@ jobs:
     steps:
       - name: Install official OpenCode CLI
         run: |
-          npm install --global @opencode/cli
+          npm install --global @opencode/cli@2.5.1
           opencode --version
-      - name: Test free model in isolated directory
+      - name: Check model catalog and run isolated free-model test
         shell: bash
         env:
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
         run: |
           set -euo pipefail
           if [ -z "${OPENCODE_API_KEY:-}" ]; then
-            echo "::error::Add the repository Actions secret OPENCODE_API_KEY first."
+            echo "::error::Missing OPENCODE_API_KEY."
             exit 1
           fi
+          echo "Repository secret is present."
           work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
           cd "$work"
+          # Read-only official catalog endpoint; never print credentials or raw response.
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.error, sys
+          req = urllib.request.Request("https://opencode.ai/console/api/v1/models", headers={"Authorization": "Bearer " + os.environ["OPENCODE_API_KEY"]})
+          try:
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  data = json.load(resp)
+          except urllib.error.HTTPError as e:
+              print(f"::error::Model catalog returned HTTP {e.code}.")
+              sys.exit(1)
+          except Exception:
+              print("::error::Model catalog network or parsing error.")
+              sys.exit(1)
+          model = data.get("opencode", {}).get("models", {}).get("deepseek-v4.1-flash-free")
+          if not model:
+              print("::error::Free DeepSeek model absent from this key's catalog.")
+              sys.exit(1)
+          cost = model.get("cost", {}).get("text", {})
+          if cost.get("input", {}).get("price") != 0 or cost.get("output", {}).get("price") != 0:
+              print("::error::Zero input and output prices not verified. No inference attempted.")
+              sys.exit(1)
+          print("Catalog authentication and zero model prices verified.")
+          PY
           cat > opencode.json <<'JSON'
           {
             "$schema": "https://opencode.ai/config.json",
@@ -30,15 +55,37 @@ jobs:
             "permissions": [{"action": "*", "resource": "*", "effect": "deny"}]
           }
           JSON
-          # Never checkout the project, send game data, or invoke a paid fallback.
-          # The prompt is fixed and only repository collaborators can dispatch.
-          if ! timeout 180s opencode run --standalone --model opencode/deepseek-v4.1-flash-free "Return exactly the text OPENCODE_OK. Do not call tools." > response.txt 2> error.txt; then
-            echo "::error::OpenCode CLI failed or timed out. Check account/model availability."
-            exit 1
-          fi
-          if ! grep -Fxq 'OPENCODE_OK' response.txt; then
-            echo "::error::Expected exact response not found."
-            exit 1
-          fi
-          echo "OPENCODE_OK"
+          # No repository checkout, private context, tools, or paid fallback.
+          rc=0
+          timeout 180s opencode --standalone run --model opencode/deepseek-v4.1-flash-free "Return exactly the text OPENCODE_OK. Do not call tools." > response.txt 2> error.txt || rc=$?
+          # Only fixed diagnostic labels are printed to the public repository logs.
+          RC="$rc" python3 - <<'PY'
+          import os, re, sys
+          from pathlib import Path
+          rc = int(os.environ["RC"])
+          out = Path("response.txt").read_text(errors="replace")
+          err = Path("error.txt").read_text(errors="replace")
+          clean = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", out)
+          if rc == 0 and "OPENCODE_OK" in [s.strip() for s in clean.splitlines()]:
+              print("OPENCODE_OK")
+              sys.exit(0)
+          combined = out + "\n" + err
+          checks = [
+              ("CLI option or command error", r"unknown (?:option|argument|command)|unexpected argument|unrecognized option"),
+              ("Authentication rejected", r"\b401\b|unauthenticated|invalid api key|unauthorized"),
+              ("Provider access forbidden", r"\b403\b|forbidden"),
+              ("Rate limit", r"\b429\b|rate.limit|too many requests"),
+              ("Model unavailable", r"model.{0,50}(?:not found|unavailable|not supported)|unknown model"),
+              ("Configuration error", r"invalid config|config.{0,30}(?:invalid|error)|validation error"),
+              ("Payment or credits required", r"\b402\b|insufficient (?:credits|balance)|payment required"),
+              ("Network failure", r"ECONNREFUSED|ENOTFOUND|network error|fetch failed"),
+          ]
+          print(f"CLI exit code: {rc}")
+          if rc == 124:
+              print("::error::CLI timeout.")
+          else:
+              matched = [name for name, pat in checks if re.search(pat, combined, re.I)]
+              print("::error::" + ("; ".join(matched) if matched else "Unclassified CLI error or missing expected response."))
+          sys.exit(1)
+          PY
           echo "Free-model smoke test passed." >> "$GITHUB_STEP_SUMMARY"
