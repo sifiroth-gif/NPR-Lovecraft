@@ -34,6 +34,8 @@ jobs:
                   data = json.load(resp)
           except urllib.error.HTTPError as e:
               print(f"::error::Model catalog returned HTTP {e.code}.")
+              if e.code == 403:
+                  print("Check OpenCode key permissions: Models only, or Models Read and Request. No inference attempted.")
               sys.exit(1)
           except Exception:
               print("::error::Model catalog network or parsing error.")
@@ -52,12 +54,13 @@ jobs:
           {
             "$schema": "https://opencode.ai/config.json",
             "model": "opencode/deepseek-v4.1-flash-free",
+            "agents": {"title": {"model": "opencode/deepseek-v4.1-flash-free"}},
             "permissions": [{"action": "*", "resource": "*", "effect": "deny"}]
           }
           JSON
           # No repository checkout, private context, tools, or paid fallback.
           rc=0
-          timeout 180s opencode --standalone run --model opencode/deepseek-v4.1-flash-free "Return exactly the text OPENCODE_OK. Do not call tools." > response.txt 2> error.txt || rc=$?
+          timeout 180s opencode run --standalone --model opencode/deepseek-v4.1-flash-free "Return exactly the text OPENCODE_OK. Do not call tools." > response.txt 2> error.txt || rc=$?
           # Only fixed diagnostic labels are printed to the public repository logs.
           RC="$rc" python3 - <<'PY'
           import os, re, sys
