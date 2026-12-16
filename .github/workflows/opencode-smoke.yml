@@ -1,0 +1,44 @@
+name: OpenCode free model smoke test
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Install official OpenCode CLI
+        run: |
+          npm install --global @opencode/cli
+          opencode --version
+      - name: Test free model in isolated directory
+        shell: bash
+        env:
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${OPENCODE_API_KEY:-}" ]; then
+            echo "::error::Add the repository Actions secret OPENCODE_API_KEY first."
+            exit 1
+          fi
+          work="$(mktemp -d)"
+          cd "$work"
+          cat > opencode.json <<'JSON'
+          {
+            "$schema": "https://opencode.ai/config.json",
+            "model": "opencode/deepseek-v4.1-flash-free",
+            "permissions": [{"action": "*", "resource": "*", "effect": "deny"}]
+          }
+          JSON
+          # Never checkout the project, send game data, or invoke a paid fallback.
+          # The prompt is fixed and only repository collaborators can dispatch.
+          if ! timeout 180s opencode run --standalone --model opencode/deepseek-v4.1-flash-free "Return exactly the text OPENCODE_OK. Do not call tools." > response.txt 2> error.txt; then
+            echo "::error::OpenCode CLI failed or timed out. Check account/model availability."
+            exit 1
+          fi
+          if ! grep -Fxq 'OPENCODE_OK' response.txt; then
+            echo "::error::Expected exact response not found."
+            exit 1
+          fi
+          echo "OPENCODE_OK"
+          echo "Free-model smoke test passed." >> "$GITHUB_STEP_SUMMARY"
